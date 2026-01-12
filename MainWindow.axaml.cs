@@ -12,6 +12,7 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using Avalonia.Input;
 
 namespace MonAppAvalonia;
 
@@ -29,17 +30,22 @@ struct vector2
 public partial class MainWindow : Window
 {
     private TextBlock _textBlock;
+    private ScrollViewer _scrollViewer;
     private const int DefaultFontSize = 12;
     private const string DefaultFontFamily = "Fira Code";
-    private string terminal;
     private int _cols = 80;
     private int _rows = 24;
+    private PtyHelper? _pty;
+    private StreamWriter? _debugLog;
     
     public MainWindow()
     {
         InitializeComponent();
-        var stackPanel = new StackPanel();
-        Content = stackPanel;
+        
+        // Ouvrir le fichier de log pour le débogage
+        _debugLog = new StreamWriter("terminal_debug.txt", false, Encoding.UTF8);
+        _debugLog.AutoFlush = true;
+        
         _textBlock = new TextBlock
         {
             FontFamily = DefaultFontFamily,
@@ -49,22 +55,147 @@ public partial class MainWindow : Window
             TextWrapping = TextWrapping.Wrap,
         };
 
-        stackPanel.Children.Add(_textBlock);
+        _scrollViewer = new ScrollViewer
+        {
+            Content = _textBlock,
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+        };
+
+        Content = _scrollViewer;
 
         this.SizeChanged += OnWindowSizeChanged;
+        this.KeyDown += OnKeyDown;
         this.Width = 800;
         this.Height = 600;
 
-        //read file testAsciicode.txt
-        string loadFiles = File.ReadAllText("testAsciiCode.txt");
+        // Démarrer le PTY avec bash
+        _pty = new PtyHelper();
+        _pty.DataReceived += OnPtyDataReceived;
+        _pty.Start(_cols, _rows);
 
-        this.terminal = loadFiles;
-        UpdateTextBlockContent(this.terminal, this.Width, this.Height);
+        // Focus pour recevoir les événements clavier
+        this.Loaded += (s, e) => this.Focus();
     }
 
     private void InitializeComponent()
     {
         AvaloniaXamlLoader.Load(this);
+    }
+
+    private void OnPtyDataReceived(object? sender, string data)
+    {
+        // Logger les données brutes pour le débogage
+        if (_debugLog != null)
+        {
+            _debugLog.Write(data);
+            
+            // Logger aussi les codes ANSI en format lisible
+            foreach (char c in data)
+            {
+                if (c == '\x1b')
+                    _debugLog.Write("[ESC]");
+                else if (c == '\r')
+                    _debugLog.Write("[CR]");
+                else if (c == '\n')
+                    _debugLog.Write("[LF]\n");
+                else if (c == '\b')
+                    _debugLog.Write("[BS]");
+                else if (c == '\t')
+                    _debugLog.Write("[TAB]");
+                else if (c < 32)
+                    _debugLog.Write($"[0x{(int)c:X2}]");
+            }
+        }
+        
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            UpdateTextBlockContent(data, this.Bounds.Width, this.Bounds.Height);
+            _scrollViewer?.ScrollToEnd();
+        });
+    }
+
+    private void OnKeyDown(object? sender, KeyEventArgs e)
+    {
+        string? textToSend = null;
+
+        switch (e.Key)
+        {
+            case Key.Enter:
+                textToSend = "\n";
+                break;
+            case Key.Back:
+                textToSend = "\x7f";
+                break;
+            case Key.Tab:
+                textToSend = "\t";
+                break;
+            case Key.Up:
+                textToSend = "\x1b[A";
+                break;
+            case Key.Down:
+                textToSend = "\x1b[B";
+                break;
+            case Key.Right:
+                textToSend = "\x1b[C";
+                break;
+            case Key.Left:
+                textToSend = "\x1b[D";
+                break;
+            case Key.Home:
+                textToSend = "\x1b[H";
+                break;
+            case Key.End:
+                textToSend = "\x1b[F";
+                break;
+            case Key.Delete:
+                textToSend = "\x1b[3~";
+                break;
+            case Key.PageUp:
+                textToSend = "\x1b[5~";
+                break;
+            case Key.PageDown:
+                textToSend = "\x1b[6~";
+                break;
+            default:
+                if ((e.KeyModifiers & KeyModifiers.Control) != 0)
+                {
+                    if (e.Key == Key.C)
+                    {
+                        textToSend = "\x03";
+                    }
+                    else if (e.Key == Key.D)
+                    {
+                        textToSend = "\x04";
+                    }
+                    else if (e.Key == Key.Z)
+                    {
+                        textToSend = "\x1a";
+                    }
+                    else if (e.Key == Key.L)
+                    {
+                        textToSend = "\x0c";
+                    }
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(e.KeySymbol))
+                    {
+                        textToSend = e.KeySymbol;
+                    }
+                    else
+                    {
+                        textToSend = e.KeySymbol;
+                    }
+                }
+                break;
+        }
+
+        if (textToSend != null)
+        {
+            _pty.Write(textToSend);
+            e.Handled = true;
+        }
     }
 
     private vector2 calculateFontScale(string fontFamily, int fontSize)
@@ -92,9 +223,8 @@ public partial class MainWindow : Window
         {
             _cols = newCols;
             _rows = newRows;
+            _pty?.SetWindowSize(_cols, _rows);
         }
-        
-        UpdateTextBlockContent(this.terminal, e.NewSize.Width, e.NewSize.Height);
     }
 
     private vector2 computeTextScalingFactor(string fontFamily, int fontSize, double width, double height)
@@ -110,9 +240,15 @@ public partial class MainWindow : Window
     private bool isEndOfEscapeCode(char c, string codeType)
     {
         if (codeType == "CSI")
-            return (c >= '@' && c <= '~');
-        else if (codeType == "OSC")
-            return c == '\x07' || c == '\x9c';
+        {
+            // Les commandes CSI se terminent par une lettre (a-z, A-Z) ou un caractère entre @ et ~
+            return (c >= '@' && c <= '~') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        }
+        else if (codeType == "OSC" || codeType == "DCS" || codeType == "PM" || codeType == "APC")
+        {
+            // OSC, DCS, PM, APC se terminent par BEL (0x07), ST (ESC \), ou parfois juste backslash
+            return c == '\x07' || c == '\x9c' || c == '\\';
+        }
         return false;
     }
 
@@ -149,7 +285,8 @@ public partial class MainWindow : Window
 
     private void UpdateTextBlockContent(string text, double width, double height)
     {
-        _textBlock.Inlines.Clear();
+        if (_textBlock.Inlines == null) return;
+        
         _textBlock.Background = Brushes.Black;
 
         bool inEscapeCode = false;
@@ -172,7 +309,11 @@ public partial class MainWindow : Window
                     TextDecorations = isUnderline ? TextDecorations.Underline : null,
                     FontStyle = isItalic ? FontStyle.Italic : FontStyle.Normal,
                 };
-                _textBlock.Inlines.Add(run);
+                
+                if (_textBlock.Inlines != null)
+                {
+                    _textBlock.Inlines.Add(run);
+                }
                 buffer = "";
             }
         }
@@ -185,6 +326,12 @@ public partial class MainWindow : Window
                     ANSIscapeType = "CSI";
                 else if (escapeCode == "" && c == ']')
                     ANSIscapeType = "OSC";
+                else if (escapeCode == "" && c == 'P')
+                    ANSIscapeType = "DCS";  // Device Control String
+                else if (escapeCode == "" && c == '^')
+                    ANSIscapeType = "PM";   // Privacy Message
+                else if (escapeCode == "" && c == '_')
+                    ANSIscapeType = "APC";  // Application Program Command
                 else
                 {
                     escapeCode += c;
@@ -192,9 +339,60 @@ public partial class MainWindow : Window
                     {
                         if (ANSIscapeType == "CSI")
                         {
+                            string fullCode = escapeCode;
                             string parameters = escapeCode.Substring(0, escapeCode.Length - 1);
-                            string[] paramList = parameters.Split(';');
                             string command = escapeCode[escapeCode.Length - 1].ToString();
+                            
+                            // Logger la requête CSI pour debug
+                            _debugLog?.WriteLine($"\n[CSI Command: {fullCode}]");
+                            
+                            // Gérer les requêtes de capacité du terminal (Device Attributes)
+                            if (command == "c")
+                            {
+                                _debugLog?.WriteLine("[Responding to DA1 with \\x1b[?1;0c]");
+                                // Primary Device Attributes (DA1)
+                                // Répondre comme VT100
+                                _pty?.Write("\x1b[?1;0c");
+                                inEscapeCode = false;
+                                escapeCode = "";
+                                ANSIscapeType = "";
+                                continue;
+                            }
+                            
+                            // Cursor Position Report
+                            if (command == "n" && parameters == "6")
+                            {
+                                _debugLog?.WriteLine("[Responding to CPR with \\x1b[1;1R]");
+                                // Répondre avec position 1,1 (row, col)
+                                _pty?.Write("\x1b[1;1R");
+                                inEscapeCode = false;
+                                escapeCode = "";
+                                ANSIscapeType = "";
+                                continue;
+                            }
+                            
+                            // Supprimer les préfixes privés (?, >, =, etc.)
+                            bool hasPrefix = false;
+                            if (parameters.Length > 0 && (parameters[0] == '?' || parameters[0] == '>' || parameters[0] == '=' || parameters[0] == '<'))
+                            {
+                                hasPrefix = true;
+                                char prefix = parameters[0];
+                                parameters = parameters.Substring(1);
+                                
+                                // Gérer les requêtes avec préfixes
+                                if (prefix == '>' && command == "c")
+                                {
+                                    _debugLog?.WriteLine("[Responding to DA2 with \\x1b[>0;0;0c]");
+                                    // Secondary Device Attributes (DA2)
+                                    _pty?.Write("\x1b[>0;0;0c");
+                                    inEscapeCode = false;
+                                    escapeCode = "";
+                                    ANSIscapeType = "";
+                                    continue;
+                                }
+                            }
+                            
+                            string[] paramList = parameters.Split(';');
 
                             if (command == "m")
                             {
@@ -209,7 +407,10 @@ public partial class MainWindow : Window
                                         continue;
                                     }
                                     
-                                    int code = int.Parse(paramList[i]);
+                                    if (!int.TryParse(paramList[i], out int code))
+                                    {
+                                        continue;
+                                    }
 
                                     switch (code)
                                     {
@@ -278,6 +479,11 @@ public partial class MainWindow : Window
                                 }
                             }
                         }
+                        else if (ANSIscapeType == "OSC" || ANSIscapeType == "DCS" || ANSIscapeType == "PM" || ANSIscapeType == "APC")
+                        {
+                            // Ignorer les séquences OSC/DCS/PM/APC pour l'instant
+                            _debugLog?.WriteLine($"\n[{ANSIscapeType} ignored: {escapeCode}]");
+                        }
                         inEscapeCode = false;
                         escapeCode = "";
                         ANSIscapeType = "";
@@ -296,6 +502,42 @@ public partial class MainWindow : Window
             {
                 continue;
             }
+            else if (c == '\b') // Backspace - supprime le dernier caractère
+            {
+                if (buffer.Length > 0)
+                {
+                    buffer = buffer.Substring(0, buffer.Length - 1);
+                }
+                else
+                {
+                    // Si le buffer est vide, supprimer du dernier Run
+                    FlushBuffer();
+                    
+                    if (_textBlock.Inlines != null && _textBlock.Inlines.Count > 0)
+                    {
+                        var lastInline = _textBlock.Inlines[_textBlock.Inlines.Count - 1];
+                        if (lastInline is Run lastRun && lastRun.Text != null && lastRun.Text.Length > 0)
+                        {
+                            if (lastRun.Text.Length == 1)
+                            {
+                                _textBlock.Inlines.RemoveAt(_textBlock.Inlines.Count - 1);
+                            }
+                            else
+                            {
+                                lastRun.Text = lastRun.Text.Substring(0, lastRun.Text.Length - 1);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (c == '\t') // Tabulation
+            {
+                // Calculer la position actuelle
+                int currentPos = buffer.Length;
+                int spacesToAdd = 8 - (currentPos % 8);
+                if (spacesToAdd == 0) spacesToAdd = 8;
+                buffer += new string(' ', spacesToAdd);
+            }
             else
             {
                 buffer += c;
@@ -307,5 +549,8 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         base.OnClosed(e);
+        _debugLog?.Close();
+        _debugLog?.Dispose();
+        _pty?.Dispose();
     }
 }
