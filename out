@@ -1,0 +1,14 @@
+App.axaml
+App.axaml.cs
+app.manifest
+[0m[01;34mbin[0m
+INDEX.JS
+MainWindow.axaml
+MainWindow.axaml.cs
+MonAppAvalonia.csproj
+MonAppAvalonia.sln
+[01;34mobj[0m
+out
+Program.cs
+testAsciiCode.txt
+test.http
