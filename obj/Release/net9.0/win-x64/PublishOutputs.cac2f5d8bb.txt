@@ -1,5 +1,0 @@
-/home/micuit-cuit/Documents/dev/MonAppAvalonia/bin/Release/net9.0/win-x64/publish/MonAppAvalonia.pdb
-/home/micuit-cuit/Documents/dev/MonAppAvalonia/bin/Release/net9.0/win-x64/publish/av_libglesv2.dll
-/home/micuit-cuit/Documents/dev/MonAppAvalonia/bin/Release/net9.0/win-x64/publish/libHarfBuzzSharp.dll
-/home/micuit-cuit/Documents/dev/MonAppAvalonia/bin/Release/net9.0/win-x64/publish/libSkiaSharp.dll
-/home/micuit-cuit/Documents/dev/MonAppAvalonia/bin/Release/net9.0/win-x64/publish/MonAppAvalonia.exe
